@@ -6,7 +6,7 @@
  * fake storage backend and a mocked LLM, no chrome.* mocks needed.
  */
 import { namesFor, translateUncached } from "./translate-core";
-import type { ReadonlyTranslationBlock, TranslateDeps } from "./translate-core";
+import type { ReadonlyConfig, ReadonlyTranslationBlock, TranslateDeps } from "./translate-core";
 import type { IndexedBlock, TranslatePayload, TranslationBlock } from "./messages";
 import { CUSTOM_MODEL_PREFIX } from "./local-endpoint";
 import { translatePlamoUncached } from "./plamo-translation";
@@ -93,6 +93,33 @@ function buildFinalBlocks(
   return merged;
 }
 
+interface PendingBatch {
+  payload: ReadonlyPayload;
+  deps: Readonly<TranslateDeps>;
+  config: ReadonlyConfig;
+  result: Promise<{ blocks: (TranslationBlock | null)[] }>;
+}
+
+// Only retain active work. Compare provider settings in memory without
+// serializing credentials into a cache key or persisting the request.
+const pending = new Set<PendingBatch>();
+
+function sameList(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((item, i) => item === right[i]);
+}
+
+function sameProvider(left: ReadonlyConfig, right: ReadonlyConfig): boolean {
+  return (
+    left.translationMode === right.translationMode &&
+    left.localModelId === right.localModelId &&
+    left.localEndpoint.baseUrl === right.localEndpoint.baseUrl &&
+    left.localEndpoint.apiKey === right.localEndpoint.apiKey &&
+    sameList(left.models, right.models) &&
+    Object.keys(left.apiKeys).length === Object.keys(right.apiKeys).length &&
+    Object.entries(left.apiKeys).every(([name, value]) => right.apiKeys[name] === value)
+  );
+}
+
 export async function translateBatch(
   payload: ReadonlyPayload,
   deps: Readonly<TranslateDeps>,
@@ -101,10 +128,34 @@ export async function translateBatch(
   error?: string;
 }> {
   const config = await deps.getConfig();
-  const { htmlBlocks, from, to } = payload;
-  if (htmlBlocks.length === 0) {
+  if (payload.htmlBlocks.length === 0) {
     return { blocks: [] };
   }
+  const active = [...pending].find(
+    (batch) =>
+      batch.deps.cache === deps.cache &&
+      batch.deps.llm === deps.llm &&
+      batch.payload.from === payload.from &&
+      batch.payload.to === payload.to &&
+      sameList(batch.payload.htmlBlocks, payload.htmlBlocks) &&
+      sameProvider(batch.config, config),
+  );
+  if (active) return structuredClone(await active.result);
+  const batch = { config, deps, payload, result: runBatch(payload, deps, config) };
+  pending.add(batch);
+  try {
+    return await batch.result;
+  } finally {
+    pending.delete(batch);
+  }
+}
+
+async function runBatch(
+  payload: ReadonlyPayload,
+  deps: Readonly<TranslateDeps>,
+  config: ReadonlyConfig,
+): Promise<{ blocks: (TranslationBlock | null)[] }> {
+  const { htmlBlocks, from, to } = payload;
   const cacheContext =
     config.translationMode === "plamo"
       ? plamoCacheContext(config.localModelId, config.localEndpoint.baseUrl)
